@@ -2710,32 +2710,22 @@ where
     functions.insert("with", |language, diagnostics, build_ctx, function| {
         let ([_, _], _) = function.expect_some_arguments()?;
         let (lambda_node, value_nodes) = function.args.split_last().unwrap();
-        // Eagerly validate each argument expression once so errors/diagnostics are reported, even
-        // if the corresponding name binding is unused. Do not pass diagnostics to the arg closures
-        // so that multiple usages don't duplicate any diagnostics.
-        for value_node in value_nodes {
-            drop(build_expression(
-                language,
-                diagnostics,
-                build_ctx,
-                value_node,
-            )?);
-        }
-        // TODO: This is currently not as efficient because it does not cache
-        // any computed values. The name bindings essentially act as temporary
-        // template aliases, and the value expressions are re-evaluated on every
-        // use. (Suggestion: maybe type-erased `PropertyPlaceholder`?)
-        let arg_closures = value_nodes
+        let value_exprs: Vec<_> = value_nodes
             .iter()
-            .map(|value_node| {
-                move || {
-                    build_expression(
-                        language,
-                        &mut TemplateDiagnostics::new(),
-                        build_ctx,
-                        value_node,
-                    )
-                    .unwrap()
+            .map(|node| build_expression(language, diagnostics, build_ctx, node))
+            .try_collect()?;
+        // Construct labeled parameter expressions
+        let value_placeholders = iter::repeat_with(PropertyPlaceholder::new)
+            .take(value_exprs.len())
+            .collect_vec();
+        let arg_closures = iter::zip(&value_exprs, &value_placeholders)
+            .map(|(expr, placeholder)| {
+                || Expression {
+                    value: ValueProperty {
+                        ty_spec: expr.value.ty_spec.clone(),
+                        property: placeholder.clone().into_dyn(),
+                    },
+                    labels: expr.labels.clone(),
                 }
             })
             .collect_vec();
@@ -2743,12 +2733,28 @@ where
             .iter()
             .map(|f| f as &dyn Fn() -> Expression<'a>)
             .collect_vec();
-        template_parser::catch_aliases(diagnostics, lambda_node, |diagnostics, node| {
+        // Construct body with the parameter expressions
+        let ValueProperty {
+            ty_spec,
+            property: body_property,
+        } = template_parser::catch_aliases(diagnostics, lambda_node, |diagnostics, node| {
             let lambda = template_parser::expect_lambda(node)?;
             build_lambda_expression(build_ctx, lambda, &arg_fns, |build_ctx, body| {
                 expect_value_expression(language, diagnostics, build_ctx, body)
             })
-        })
+        })?;
+        // Evaluate the body with the parameter bindings; uses recursion since
+        // there shouldn't be many parameters.
+        let property = iter::zip(value_exprs, value_placeholders).rfold(
+            body_property,
+            |inner, (expr, placeholder)| {
+                expr.value
+                    .property
+                    .and_then(move |value| placeholder.with_value(value, || inner.extract()))
+                    .into_dyn()
+            },
+        );
+        Ok(ValueProperty { ty_spec, property })
     });
     functions.insert("coalesce", |language, diagnostics, build_ctx, function| {
         let ([], content_nodes) = function.expect_some_arguments()?;
